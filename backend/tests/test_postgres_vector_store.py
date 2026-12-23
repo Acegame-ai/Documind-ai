@@ -43,7 +43,7 @@ class FakeConnection:
             return FakeResult([(str(uuid4()),)])
         if normalized_query.startswith("SELECT count(*)"):
             return FakeResult([(3,)])
-        if "chunks.embedding <=>" in normalized_query:
+        if "chunks.embedding OPERATOR(extensions.<=>)" in normalized_query:
             return FakeResult(
                 [
                     (
@@ -150,6 +150,10 @@ class PostgresVectorStoreTests(unittest.TestCase):
         )
 
         query, parameters = self.database.connection_instance.calls[0]
+        self.assertIn(
+            "chunks.embedding OPERATOR(extensions.<=>) %s::extensions.vector",
+            query,
+        )
         self.assertIn("chunks.owner_uid = %s", query)
         self.assertIn("documents.owner_uid = %s", query)
         self.assertIn("documents.original_filename = %s", query)

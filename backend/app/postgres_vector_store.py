@@ -148,7 +148,8 @@ class PostgresVectorStore:
                     chunks.page_number,
                     chunks.chunk_index,
                     chunks.metadata,
-                    chunks.embedding <=> %s::extensions.vector AS distance,
+                    chunks.embedding OPERATOR(extensions.<=>)
+                        %s::extensions.vector AS distance,
                     documents.original_filename
                 FROM public.document_chunks AS chunks
                 JOIN public.documents AS documents
