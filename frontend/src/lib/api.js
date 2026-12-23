@@ -1,10 +1,26 @@
 const configuredBaseUrl = import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8000";
 export const API_BASE_URL = configuredBaseUrl.replace(/\/+$/, "");
+let getIdToken = async () => null;
+
+export function setApiIdTokenProvider(provider) {
+  getIdToken = provider;
+}
 
 async function request(path, options = {}, responseType = "json") {
+  const headers = new Headers(options.headers || {});
+  const target = new URL(`${API_BASE_URL}${path}`, window.location.origin);
+  if (
+    target.origin === new URL(API_BASE_URL, window.location.origin).origin
+  ) {
+    const token = await getIdToken();
+    if (token) headers.set("Authorization", `Bearer ${token}`);
+  }
   let response;
   try {
-    response = await fetch(`${API_BASE_URL}${path}`, options);
+    response = await fetch(`${API_BASE_URL}${path}`, {
+      ...options,
+      headers,
+    });
   } catch {
     throw new Error(
       `Could not connect to DocuMind at ${API_BASE_URL}. Check that the backend is running.`,
@@ -13,7 +29,9 @@ async function request(path, options = {}, responseType = "json") {
 
   const contentType = response.headers.get("content-type") || "";
   let result = null;
-  if (contentType.includes("application/json")) {
+  if (responseType === "blob") {
+    result = await response.blob();
+  } else if (contentType.includes("application/json")) {
     try {
       result = await response.json();
     } catch {
@@ -24,6 +42,12 @@ async function request(path, options = {}, responseType = "json") {
   }
 
   if (!response.ok) {
+    if (response.status === 401) {
+      throw new Error("Your session has expired. Sign in again.");
+    }
+    if (response.status === 403) {
+      throw new Error("You do not have access to this document.");
+    }
     throw new Error(result?.detail || `The request failed (${response.status}).`);
   }
   return result;
@@ -105,5 +129,21 @@ export function getDocumentPreviewText(filename) {
     `/documents/${encodeURIComponent(filename)}/preview`,
     {},
     "text",
+  );
+}
+
+export async function getDocumentPreviewBlob(filename) {
+  return request(
+    `/documents/${encodeURIComponent(filename)}/preview`,
+    {},
+    "blob",
+  );
+}
+
+export async function getDocumentDownloadBlob(filename) {
+  return request(
+    `/documents/${encodeURIComponent(filename)}/download`,
+    {},
+    "blob",
   );
 }

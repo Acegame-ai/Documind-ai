@@ -95,6 +95,7 @@ export default function Sidebar({
   onSummariseDocument,
   theme,
   onToggleTheme,
+  onSignOut,
 }) {
   return (
     <>
@@ -204,6 +205,16 @@ export default function Sidebar({
             <Icon name={theme === "dark" ? "sun" : "moon"} size={17} />
             <span>{theme === "dark" ? "Light mode" : "Dark mode"}</span>
           </button>
+          {onSignOut && (
+            <button
+              className="settings-button"
+              type="button"
+              onClick={onSignOut}
+            >
+              <Icon name="logout" size={17} />
+              <span>Sign out</span>
+            </button>
+          )}
           <div className="connection-status">
             <span className={`status-dot is-${backendStatus}`} />
             <span>

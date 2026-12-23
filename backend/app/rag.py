@@ -12,7 +12,7 @@ from app.gemini_service import (
     RetrievedContext,
     generate_answer,
 )
-from app.vector_store import RetrievedChunk, VectorStore
+from app.vector_store import RetrievedChunk, VectorStore, VectorStoreBackend
 
 
 DEFAULT_RESULT_COUNT = 5
@@ -67,7 +67,7 @@ class RAGPipeline:
 
     def __init__(
         self,
-        vector_store: VectorStore | None = None,
+        vector_store: VectorStoreBackend | None = None,
         embedding_function: EmbeddingFunction | None = None,
         answer_function: AnswerFunction | None = None,
     ) -> None:

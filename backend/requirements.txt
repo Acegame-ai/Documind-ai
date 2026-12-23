@@ -9,3 +9,5 @@ google-genai
 httpx
 python-dotenv
 pydantic
+psycopg[binary,pool]
+firebase-admin

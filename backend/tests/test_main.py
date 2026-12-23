@@ -10,10 +10,16 @@ import pymupdf
 
 from app.document_storage import DocumentStorage, DocumentStorageError
 from app.conversation_storage import ConversationStorage
+from app.auth import LOCAL_OWNER_UID, get_current_owner_uid
+from app.database import DATABASE_URL_ENV, PostgresDatabase
+from app.postgres_document_store import DocumentRecord
 from app.gemini_service import API_KEY_ENV
 from app.main import (
     app,
+    _delete_postgres_document,
+    get_render_port,
     get_document_storage,
+    get_document_store,
     get_conversation_storage,
     get_rag_pipeline,
     get_vector_store,
@@ -32,6 +38,10 @@ from app.vector_store import (
     StoredDocument,
     VectorStoreError,
 )
+from app.supabase_storage import (
+    SupabaseDocumentStorage,
+    SupabaseStorageSettings,
+)
 
 
 class FastAPITests(unittest.TestCase):
@@ -47,6 +57,9 @@ class FastAPITests(unittest.TestCase):
             os.path.join(self.temp_directory.name, "conversations.sqlite3")
         )
         app.dependency_overrides[get_vector_store] = lambda: self.vector_store
+        app.dependency_overrides[get_current_owner_uid] = (
+            lambda: LOCAL_OWNER_UID
+        )
         app.dependency_overrides[get_rag_pipeline] = lambda: self.pipeline
         app.dependency_overrides[get_document_storage] = (
             lambda: self.document_storage
@@ -62,6 +75,324 @@ class FastAPITests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {"status": "ok"})
+
+    def test_ready_endpoint_is_light_in_local_mode(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            response = self.client.get("/health/ready")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["status"], "ready")
+        self.assertEqual(response.json()["database"], "local")
+
+    def test_ready_endpoint_fails_closed_in_production_until_auth_is_added(self) -> None:
+        fake_database = Mock()
+        fake_database.connection.return_value = Mock()
+        with patch.dict(
+            os.environ,
+            {
+                DATABASE_URL_ENV:
+                    "postgresql://db.example/postgres?sslmode=require",
+                "SUPABASE_URL": "https://project.example.supabase.co",
+                "SUPABASE_SERVICE_ROLE_KEY": "test-service-role-key",
+                "SUPABASE_STORAGE_BUCKET": "private-documents",
+                "GEMINI_API_KEY": "test-gemini-key",
+            },
+            clear=True,
+        ), patch("app.main.get_database", return_value=fake_database), patch(
+            "app.main._verify_database_connection"
+        ), patch(
+            "app.main.verify_firebase_admin_configuration",
+            side_effect=RuntimeError("Firebase Admin is not configured."),
+        ):
+            response = self.client.get("/health/ready")
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json()["detail"], "Production readiness checks did not pass.")
+
+    def test_ready_endpoint_reports_ready_when_production_dependencies_are_ready(self) -> None:
+        fake_database = Mock()
+        with patch.dict(
+            os.environ,
+            {
+                DATABASE_URL_ENV:
+                    "postgresql://db.example/postgres?sslmode=require",
+                "SUPABASE_URL": "https://project.example.supabase.co",
+                "SUPABASE_SERVICE_ROLE_KEY": "test-service-role-key",
+                "SUPABASE_STORAGE_BUCKET": "private-documents",
+                "GEMINI_API_KEY": "test-gemini-key",
+            },
+            clear=True,
+        ), patch("app.main.get_database", return_value=fake_database), patch(
+            "app.main._verify_database_connection"
+        ), patch(
+            "app.main.verify_firebase_admin_configuration"
+        ):
+            response = self.client.get("/health/ready")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["status"], "ready")
+        self.assertEqual(response.json()["authentication"], "ready")
+
+    def test_render_port_validation(self) -> None:
+        with patch.dict(os.environ, {"PORT": "4321"}, clear=True):
+            self.assertEqual(get_render_port(), 4321)
+        with patch.dict(os.environ, {"PORT": "invalid"}, clear=True):
+            with self.assertRaises(RuntimeError):
+                get_render_port()
+
+    def test_database_backed_data_routes_fail_closed_until_firebase_auth(self) -> None:
+        app.dependency_overrides.pop(get_current_owner_uid)
+        with patch.object(
+            self.conversation_storage,
+            "append_message",
+        ) as append_message:
+            with patch.dict(
+                os.environ,
+                {
+                    DATABASE_URL_ENV:
+                        "postgresql://db.example/postgres?sslmode=require"
+                },
+            ):
+                documents = self.client.get("/documents")
+                conversation = self.client.post(
+                    "/conversations/guessed-id/messages",
+                    json={"role": "user", "text": "Question"},
+                )
+
+        self.assertEqual(documents.status_code, 401)
+        self.assertEqual(conversation.status_code, 401)
+        self.assertEqual(
+            documents.json(),
+            {"detail": "Authentication required."},
+        )
+        self.vector_store.list_documents.assert_not_called()
+        append_message.assert_not_called()
+
+    def test_vector_store_factory_selects_owner_bound_postgres(self) -> None:
+        database = Mock(spec=PostgresDatabase)
+
+        store = get_vector_store(
+            owner_uid="verified-firebase-uid",
+            database=database,
+        )
+
+        self.assertEqual(store.owner_uid, "verified-firebase-uid")
+
+    def test_production_upload_stores_private_object_metadata_then_chunks(self) -> None:
+        storage_client = Mock()
+        bucket_response = Mock()
+        bucket_response.json.return_value = {"public": False}
+        bucket_response.raise_for_status.return_value = None
+        upload_response = Mock()
+        upload_response.raise_for_status.return_value = None
+        storage_client.get.return_value = bucket_response
+        storage_client.post.return_value = upload_response
+        storage = SupabaseDocumentStorage(
+            SupabaseStorageSettings(
+                project_url="https://project.example.supabase.co",
+                service_role_key="test-key",
+            ),
+            storage_client,
+        )
+        document_store = Mock()
+        document_store.get_by_filename.return_value = None
+        document_store.create.side_effect = lambda document_id, filename, path, file_type, size: DocumentRecord(
+            document_id, filename, path, file_type, size
+        )
+        app.dependency_overrides[get_document_storage] = lambda: storage
+        app.dependency_overrides[get_document_store] = lambda: document_store
+        app.dependency_overrides[get_current_owner_uid] = lambda: "verified-user"
+
+        with patch(
+            "app.main.generate_embeddings",
+            return_value=[[0.1] * 384],
+        ):
+            response = self.client.post(
+                "/documents/upload",
+                files={"file": ("notes.txt", b"Original text", "text/plain")},
+            )
+
+        self.assertEqual(response.status_code, 201)
+        document_store.create.assert_called_once()
+        self.vector_store.add_chunks.assert_called_once()
+        self.assertEqual(
+            document_store.create.call_args.args[2].split("/")[0],
+            "verified-user",
+        )
+        self.assertEqual(document_store.create.call_args.args[3], "txt")
+        self.assertEqual(document_store.create.call_args.args[4], len(b"Original text"))
+        self.assertEqual(storage_client.post.call_args.kwargs["content"], b"Original text")
+
+    def test_production_preview_is_owner_scoped_and_backend_mediated(self) -> None:
+        document_id = "f9378c67-9624-4888-8a5a-d7a10257080e"
+        document_store = Mock()
+        document_store.get_by_filename.return_value = DocumentRecord(
+            document_id,
+            "manual.pdf",
+            f"verified-user/{document_id}/manual.pdf",
+            "pdf",
+            12,
+        )
+        storage_client = Mock()
+        private_bucket = Mock()
+        private_bucket.json.return_value = {"public": False}
+        private_bucket.raise_for_status.return_value = None
+        original = Mock()
+        original.content = b"%PDF-1.4 original"
+        original.status_code = 200
+        original.raise_for_status.return_value = None
+        storage_client.get.side_effect = [private_bucket, original]
+        storage = SupabaseDocumentStorage(
+            SupabaseStorageSettings(
+                project_url="https://project.example.supabase.co",
+                service_role_key="test-key",
+            ),
+            storage_client,
+        )
+        app.dependency_overrides[get_document_storage] = lambda: storage
+        app.dependency_overrides[get_document_store] = lambda: document_store
+        app.dependency_overrides[get_current_owner_uid] = lambda: "verified-user"
+
+        response = self.client.get("/documents/manual.pdf/preview")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, b"%PDF-1.4 original")
+        self.assertTrue(response.headers["content-disposition"].startswith("inline;"))
+        self.assertIn(
+            "verified-user",
+            storage_client.get.call_args_list[1].args[0],
+        )
+
+    def test_production_preview_rejects_other_users_document_before_storage(self) -> None:
+        document_store = Mock()
+        document_store.get_by_filename.return_value = None
+        storage_client = Mock()
+        storage = SupabaseDocumentStorage(
+            SupabaseStorageSettings(
+                project_url="https://project.example.supabase.co",
+                service_role_key="test-key",
+            ),
+            storage_client,
+        )
+        app.dependency_overrides[get_document_storage] = lambda: storage
+        app.dependency_overrides[get_document_store] = lambda: document_store
+        app.dependency_overrides[get_current_owner_uid] = lambda: "user-b"
+
+        response = self.client.get("/documents/guessed.pdf/download")
+
+        self.assertEqual(response.status_code, 404)
+        storage_client.get.assert_not_called()
+        document_store.get_by_filename.assert_called_once_with("guessed.pdf")
+
+    def test_production_delete_cascades_metadata_and_removes_private_original(self) -> None:
+        document_id = "f9378c67-9624-4888-8a5a-d7a10257080e"
+        record = DocumentRecord(
+            document_id,
+            "manual.pdf",
+            f"verified-user/{document_id}/manual.pdf",
+            "pdf",
+            12,
+        )
+        document_store = Mock()
+        document_store.get_by_filename.return_value = record
+        storage_client = Mock()
+        private_bucket = Mock()
+        private_bucket.json.return_value = {"public": False}
+        private_bucket.raise_for_status.return_value = None
+        original = Mock()
+        original.content = b"original pdf"
+        original.status_code = 200
+        original.raise_for_status.return_value = None
+        storage_client.get.side_effect = [
+            private_bucket,
+            original,
+            private_bucket,
+        ]
+        deleted = Mock()
+        deleted.raise_for_status.return_value = None
+        storage_client.delete.return_value = deleted
+        storage = SupabaseDocumentStorage(
+            SupabaseStorageSettings(
+                project_url="https://project.example.supabase.co",
+                service_role_key="test-key",
+            ),
+            storage_client,
+        )
+        app.dependency_overrides[get_document_storage] = lambda: storage
+        app.dependency_overrides[get_document_store] = lambda: document_store
+        app.dependency_overrides[get_current_owner_uid] = lambda: "verified-user"
+
+        with patch.object(
+            self.conversation_storage,
+            "delete_document",
+        ) as delete_conversation:
+            response = self.client.delete("/documents/manual.pdf")
+
+        self.assertEqual(response.status_code, 200)
+        document_store.delete.assert_called_once_with(document_id)
+        self.vector_store.delete_document.assert_not_called()
+        delete_conversation.assert_not_called()
+        storage_client.delete.assert_called_once()
+
+    def test_failed_database_delete_restores_original_object(self) -> None:
+        document_id = "f9378c67-9624-4888-8a5a-d7a10257080e"
+        record = DocumentRecord(
+            document_id,
+            "manual.pdf",
+            f"verified-user/{document_id}/manual.pdf",
+            "pdf",
+            12,
+        )
+        storage_client = Mock()
+        private_bucket = Mock()
+        private_bucket.json.return_value = {"public": False}
+        private_bucket.raise_for_status.return_value = None
+        original = Mock()
+        original.content = b"original pdf"
+        original.status_code = 200
+        original.raise_for_status.return_value = None
+        storage_client.get.side_effect = [
+            private_bucket,
+            original,
+            private_bucket,
+            private_bucket,
+        ]
+        deleted = Mock()
+        deleted.raise_for_status.return_value = None
+        storage_client.delete.return_value = deleted
+        restored = Mock()
+        restored.raise_for_status.return_value = None
+        storage_client.post.return_value = restored
+        storage = SupabaseDocumentStorage(
+            SupabaseStorageSettings(
+                project_url="https://project.example.supabase.co",
+                service_role_key="test-key",
+            ),
+            storage_client,
+        )
+        document_store = Mock()
+        document_store.delete.side_effect = VectorStoreError(
+            "metadata database unavailable"
+        )
+
+        with self.assertRaises(VectorStoreError):
+            _delete_postgres_document(
+                record,
+                "verified-user",
+                storage,
+                document_store,
+            )
+
+        self.assertEqual(storage_client.post.call_args.kwargs["content"], b"original pdf")
+        self.assertEqual(storage_client.post.call_args.kwargs["headers"]["x-upsert"], "true")
+
+    def test_local_document_storage_factory_remains_available(self) -> None:
+        get_document_storage.cache_clear()
+        with patch("app.main.get_configured_database", return_value=None):
+            storage = get_document_storage()
+
+        self.assertIsInstance(storage, DocumentStorage)
+        get_document_storage.cache_clear()
 
     def test_uploads_txt_extracts_chunks_and_stores_embeddings(self) -> None:
         content = b"DocuMind indexes a plain text document."
@@ -581,12 +912,24 @@ class FastAPITests(unittest.TestCase):
                 "Access-Control-Request-Method": "GET",
             },
         )
+        firebase = self.client.options(
+            "/health",
+            headers={
+                "Origin": "https://documinda1.web.app",
+                "Access-Control-Request-Method": "GET",
+                "Access-Control-Request-Headers": "authorization,content-type",
+            },
+        )
 
         self.assertEqual(
             allowed.headers.get("access-control-allow-origin"),
             "http://localhost:5173",
         )
         self.assertNotIn("access-control-allow-origin", denied.headers)
+        self.assertEqual(
+            firebase.headers.get("access-control-allow-origin"),
+            "https://documinda1.web.app",
+        )
 
 
 if __name__ == "__main__":

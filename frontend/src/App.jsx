@@ -8,6 +8,7 @@ import SettingsDialog from "./components/SettingsDialog.jsx";
 import Sidebar from "./components/Sidebar.jsx";
 import UploadDialog from "./components/UploadDialog.jsx";
 import SummaryDialog from "./components/SummaryDialog.jsx";
+import { signOutCurrentUser } from "./lib/firebase.js";
 import {
   API_BASE_URL,
   askQuestion,
@@ -374,6 +375,13 @@ export default function App() {
         onToggleTheme={() =>
           setTheme((current) => (current === "dark" ? "light" : "dark"))
         }
+        onSignOut={async () => {
+          try {
+            await signOutCurrentUser();
+          } catch (error) {
+            setGlobalError(error.message || "Could not sign out.");
+          }
+        }}
       />
 
       <main className="workspace">

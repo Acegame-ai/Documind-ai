@@ -2,9 +2,9 @@ import { useEffect, useState } from "react";
 
 import Icon from "./Icon.jsx";
 import {
-  getDocumentDownloadUrl,
+  getDocumentDownloadBlob,
+  getDocumentPreviewBlob,
   getDocumentPreviewText,
-  getDocumentPreviewUrl,
 } from "../lib/api.js";
 
 function getExtension(filename) {
@@ -30,6 +30,7 @@ export default function DocumentPreviewDialog({
   const [text, setText] = useState("");
   const [isLoading, setIsLoading] = useState(extension !== "pdf");
   const [error, setError] = useState("");
+  const [previewUrl, setPreviewUrl] = useState("");
 
   useEffect(() => {
     function handleKeyDown(event) {
@@ -45,7 +46,26 @@ export default function DocumentPreviewDialog({
       setIsLoading(false);
       setText("");
       setError("");
-      return undefined;
+      if (typeof getDocumentPreviewBlob !== "function") {
+        setPreviewUrl("");
+        return undefined;
+      }
+      let active = true;
+      getDocumentPreviewBlob(filename)
+        .then((blob) => {
+          if (!active) return;
+          setPreviewUrl(URL.createObjectURL(blob));
+        })
+        .catch((previewError) => {
+          if (active) setError(previewError.message);
+        });
+      return () => {
+        active = false;
+        setPreviewUrl((current) => {
+          if (current) URL.revokeObjectURL(current);
+          return "";
+        });
+      };
     }
 
     let active = true;
@@ -120,13 +140,27 @@ export default function DocumentPreviewDialog({
                 Next
               </button>
             </div>
-            <a
+            <button
               className="reader-download"
-              href={getDocumentDownloadUrl(filename)}
+              type="button"
+              onClick={async () => {
+                if (typeof getDocumentDownloadBlob !== "function") return;
+                try {
+                  const blob = await getDocumentDownloadBlob(filename);
+                  const url = URL.createObjectURL(blob);
+                  const link = document.createElement("a");
+                  link.href = url;
+                  link.download = filename;
+                  link.click();
+                  URL.revokeObjectURL(url);
+                } catch (downloadError) {
+                  setError(downloadError.message);
+                }
+              }}
             >
               <Icon name="download" size={16} />
               <span>Download original</span>
-            </a>
+            </button>
             <button
               className="icon-button reader-close"
               type="button"
@@ -140,11 +174,22 @@ export default function DocumentPreviewDialog({
 
         <div className="reader-content">
           {extension === "pdf" ? (
-            <iframe
-              className="reader-pdf"
-              src={getDocumentPreviewUrl(filename)}
-              title={`PDF preview: ${filename}`}
-            />
+            previewUrl ? (
+              <iframe
+                className="reader-pdf"
+                src={previewUrl}
+                title={`PDF preview: ${filename}`}
+              />
+            ) : error ? (
+              <div className="reader-state reader-error" role="alert">
+                <strong>Preview unavailable</strong>
+                <p>{error}</p>
+              </div>
+            ) : (
+              <p className="reader-state" role="status">
+                Loading document preview…
+              </p>
+            )
           ) : isLoading ? (
             <p className="reader-state" role="status">
               Reading document…

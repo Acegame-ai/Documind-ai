@@ -7,7 +7,7 @@ import os
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
+from typing import Protocol, Sequence
 
 import chromadb
 from chromadb.api import ClientAPI, Collection
@@ -33,7 +33,7 @@ class RetrievedChunk:
 
     id: str
     text: str
-    metadata: dict[str, str | int | float | bool]
+    metadata: dict[str, object]
     distance: float | None
 
 
@@ -55,6 +55,31 @@ class StoredDocument:
     filename: str
     chunk_count: int
     page_numbers: tuple[int, ...]
+
+
+class VectorStoreBackend(Protocol):
+    """Operations shared by local ChromaDB and owner-scoped PostgreSQL."""
+
+    def add_chunks(
+        self,
+        chunks: Sequence[TextChunk],
+        embeddings: Sequence[Sequence[float]],
+    ) -> list[str]: ...
+
+    def search(
+        self,
+        query_embedding: Sequence[float],
+        n_results: int = DEFAULT_RESULT_COUNT,
+        filename_filter: str | None = None,
+    ) -> list[RetrievedChunk]: ...
+
+    def get_document_chunks(self, filename: str) -> list[DocumentChunk]: ...
+
+    def delete_document(self, filename: str) -> None: ...
+
+    def count_chunks(self) -> int: ...
+
+    def list_documents(self) -> list[StoredDocument]: ...
 
 
 class VectorStore:
